@@ -390,6 +390,19 @@ if [ "$USES_IMMORTAL_LUCI" != "true" ]; then
   fi
 fi
 
+# MaoFan（猫点饭）主题
+MAOFAN_TMP="$(mktemp -d)/luci-theme-maofan"
+if git clone --depth 1 https://github.com/huladabang/luci-theme-maofan "$MAOFAN_TMP" 2>&1 | tail -3 \
+   && [ -d "$MAOFAN_TMP/packages" ]; then
+  mkdir -p "$PKG_DIR/maofan"
+  cp -r "$MAOFAN_TMP/packages/"* "$PKG_DIR/maofan/"
+  echo "✅ MaoFan 主题包已拷贝到 $PKG_DIR/maofan"
+else
+  echo "::error::MaoFan 主题源码拉取失败"
+  exit 1
+fi
+rm -rf "$MAOFAN_TMP"
+
 echo "=========================================="
 echo "diy-part1.sh 完成"
 echo "=========================================="
