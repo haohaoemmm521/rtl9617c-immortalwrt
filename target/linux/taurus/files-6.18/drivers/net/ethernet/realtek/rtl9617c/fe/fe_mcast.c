@@ -70,19 +70,17 @@ static bool rtl_fe_mcast_port_test(const u8 ports[RTL_FE_MCAST_MASK_BYTES],
 		  BIT(port % RTL_FE_MCAST_BITS_PER_BYTE));
 }
 
-static int rtl_fe_mcast_wait(struct rtl_fe *fe, unsigned int reg)
+static enum rtl_ne_ind_chan rtl_fe_mcast_chan(unsigned int cmd_reg)
 {
-	unsigned int retry;
-
-	/* aal_arb_mc_fib_set() polls bit31 of the command register up to
-	 * 10000 times before it gives up.
-	 */
-	for (retry = 0; retry < RTL_FE_MCAST_POLL_COUNT; retry++) {
-		if (!(rtl_fe_read(fe, reg) & RTL_NI_INDIRECT_BUSY))
-			return 0;
-		udelay(1);
+	switch (cmd_reg) {
+	case RTL_FE_MCE_CMD:
+		return RTL_NE_IND_MCE;
+	case RTL_FE_ARB_MC_FIB_CMD:
+		return RTL_NE_IND_L2FE_ARB_MC_FIB;
+	default:
+		WARN_ON_ONCE(1);
+		return RTL_NE_IND_L2FE_ARB_MC_FIB;
 	}
-	return -ETIMEDOUT;
 }
 
 static int rtl_fe_mcast_table_read(struct rtl_fe *fe, unsigned int cmd_reg,
@@ -90,36 +88,12 @@ static int rtl_fe_mcast_table_read(struct rtl_fe *fe, unsigned int cmd_reg,
 				   unsigned int index_mask, u32 *words,
 				   unsigned int count)
 {
-	unsigned int i;
-	int ret;
-
 	if (index & ~index_mask)
 		return -EINVAL;
-	rtl_fe_write(fe, cmd_reg, RTL_NI_INDIRECT_ACCESS | index);
-	ret = rtl_fe_mcast_wait(fe, cmd_reg);
-	if (ret)
-		return ret;
-	for (i = 0; i < count; i++)
-		words[i] = rtl_fe_read(fe,
-				       data_reg - RTL_FE_MCAST_WORD_BYTES * i);
-	return 0;
-}
-
-static int rtl_fe_mcast_table_write(struct rtl_fe *fe, unsigned int cmd_reg,
-				    unsigned int data_reg, unsigned int index,
-				    unsigned int index_mask, const u32 *words,
-				    unsigned int count)
-{
-	unsigned int i;
-
-	if (index & ~index_mask)
-		return -EINVAL;
-	for (i = 0; i < count; i++)
-		rtl_fe_write(fe, data_reg - RTL_FE_MCAST_WORD_BYTES * i,
-			     words[i]);
-	rtl_fe_write(fe, cmd_reg, RTL_NI_INDIRECT_ACCESS |
-		     RTL_NI_INDIRECT_WRITE | index);
-	return rtl_fe_mcast_wait(fe, cmd_reg);
+	return rtl_ne_ind_read_desc(fe->ind, rtl_fe_mcast_chan(cmd_reg),
+				    cmd_reg, RTL_NI_INDIRECT_ACCESS | index,
+				    RTL_NI_INDIRECT_BUSY, data_reg,
+				    words, count);
 }
 
 /* Every table write is followed by a read-back and a bit-for-bit compare.
@@ -132,16 +106,26 @@ static int rtl_fe_mcast_write_verify(struct rtl_fe *fe, unsigned int cmd_reg,
 				     unsigned int index_mask,
 				     const u32 *words, unsigned int count)
 {
+	enum rtl_ne_ind_chan chan = rtl_fe_mcast_chan(cmd_reg);
 	u32 readback[RTL_FE_MCAST_FIB_WORDS];
 	unsigned int i;
 	int ret;
 
-	ret = rtl_fe_mcast_table_write(fe, cmd_reg, data_reg, index,
-				       index_mask, words, count);
-	if (ret)
-		return ret;
-	ret = rtl_fe_mcast_table_read(fe, cmd_reg, data_reg, index,
-				      index_mask, readback, count);
+	if (index & ~index_mask)
+		return -EINVAL;
+	rtl_ne_ind_lock(fe->ind, chan);
+	ret = rtl_ne_ind_write_desc_locked(fe->ind, chan, cmd_reg,
+					   RTL_NI_INDIRECT_ACCESS |
+					   RTL_NI_INDIRECT_WRITE | index,
+					   RTL_NI_INDIRECT_BUSY, data_reg,
+					   words, count);
+	if (!ret)
+		ret = rtl_ne_ind_read_desc_locked(fe->ind, chan, cmd_reg,
+						  RTL_NI_INDIRECT_ACCESS |
+						  index,
+						  RTL_NI_INDIRECT_BUSY,
+						  data_reg, readback, count);
+	rtl_ne_ind_unlock(fe->ind, chan);
 	if (ret)
 		return ret;
 	for (i = 0; i < count; i++)
@@ -293,6 +277,7 @@ static int rtl_fe_mcast_alloc_locked(struct rtl_fe *fe, u16 *mcgid)
 	m->mcgid[index].users = 1;
 	m->mcgid[index].hw_index = RTL_FE_MCAST_NONE;
 	m->mcgid[index].prev_index = RTL_FE_MCAST_NONE;
+	m->mcgid[index].hw_programmed = false;
 	*mcgid = index;
 	return 0;
 }
@@ -341,6 +326,7 @@ static int rtl_fe_mcast_binding_free(struct rtl_fe *fe, u16 mcgid,
 	if (!err) {
 		fe->mcast->mcgid[mcgid].prev_index = RTL_FE_MCAST_NONE;
 		fe->mcast->mcgid[mcgid].hw_index = RTL_FE_MCAST_NONE;
+		fe->mcast->mcgid[mcgid].hw_programmed = false;
 	}
 	return err;
 }
@@ -366,6 +352,7 @@ static int rtl_fe_mcast_free_locked(struct rtl_fe *fe, u16 mcgid)
 		}
 	}
 	__clear_bit(mcgid, fe->mcast->mcgids);
+	entry->hw_programmed = false;
 	return 0;
 }
 
@@ -389,6 +376,7 @@ static void rtl_fe_mcast_group_clear(struct rtl_fe *fe, u16 mcgid)
 	struct rtl_fe_mcast *m = fe->mcast;
 	unsigned int i;
 
+	m->mcgid[mcgid].hw_programmed = false;
 	if (m->mcgid[mcgid].hw_index != RTL_FE_MCAST_NONE)
 		rtl_fe_mcast_mce_write_members(fe, m->mcgid[mcgid].hw_index, 0);
 	for (i = 0; i < RTL_FE_MCAST_FIBS; i++) {
@@ -402,6 +390,9 @@ static void rtl_fe_mcast_group_clear(struct rtl_fe *fe, u16 mcgid)
 	}
 }
 
+static void rtl_fe_mcast_fib_encode_port(unsigned int port,
+					 u32 words[RTL_FE_MCAST_FIB_WORDS]);
+
 /* Rebuild one group: bind an MCE slot on first use, detach the old member
  * bitmap, release the old member entries, write the new member entries and
  * finally publish the new bitmap.  The live MCE entry never references an
@@ -411,10 +402,10 @@ static int rtl_fe_mcast_program_locked(struct rtl_fe *fe, u16 mcgid,
 				       const u8 ports[RTL_FE_MCAST_MASK_BYTES],
 				       const u32 *words)
 {
-	static const u32 zero[RTL_FE_MCAST_FIB_WORDS];
 	struct rtl_fe_mcast *m = fe->mcast;
 	struct rtl_fe_mcgid *entry;
 	unsigned int i, index, used_by_others = 0;
+	u32 port_words[RTL_FE_MCAST_FIB_WORDS];
 	u64 members;
 	int ret;
 
@@ -423,6 +414,7 @@ static int rtl_fe_mcast_program_locked(struct rtl_fe *fe, u16 mcgid,
 	entry = &m->mcgid[mcgid];
 	if (!entry->users)
 		return -EINVAL;
+	entry->hw_programmed = false;
 
 	/* Capacity check before anything is disturbed: a group that cannot
 	 * fit must leave the live members untouched.
@@ -460,7 +452,12 @@ static int rtl_fe_mcast_program_locked(struct rtl_fe *fe, u16 mcgid,
 		ret = rtl_fe_mcast_fib_slot_alloc(fe, mcgid, i, &index);
 		if (ret)
 			goto abort;
-		ret = rtl_fe_mcast_fib_write(fe, index, words ? words : zero);
+		if (words) {
+			ret = rtl_fe_mcast_fib_write(fe, index, words);
+		} else {
+			rtl_fe_mcast_fib_encode_port(i, port_words);
+			ret = rtl_fe_mcast_fib_write(fe, index, port_words);
+		}
 		if (ret)
 			goto abort;
 	}
@@ -468,6 +465,7 @@ static int rtl_fe_mcast_program_locked(struct rtl_fe *fe, u16 mcgid,
 					     rtl_fe_mcast_members(m, mcgid));
 	if (ret)
 		goto abort;
+	entry->hw_programmed = true;
 	return 0;
 
 abort:
@@ -523,6 +521,7 @@ static int rtl_fe_mcast_member_set_locked(struct rtl_fe *fe, u16 mcgid,
 	if (m->fib[index].used && m->fib[index].mcgid != mcgid)
 		return -EBUSY;
 
+	entry->hw_programmed = false;
 	if (entry->hw_index == RTL_FE_MCAST_NONE) {
 		ret = rtl_fe_mcast_mce_slot_alloc(fe, mcgid, &i);
 		if (ret)
@@ -544,8 +543,11 @@ static int rtl_fe_mcast_member_set_locked(struct rtl_fe *fe, u16 mcgid,
 		}
 		return ret;
 	}
-	return rtl_fe_mcast_mce_write_members(fe, entry->hw_index,
-					      rtl_fe_mcast_members(m, mcgid));
+	ret = rtl_fe_mcast_mce_write_members(fe, entry->hw_index,
+					     rtl_fe_mcast_members(m, mcgid));
+	if (!ret)
+		entry->hw_programmed = true;
+	return ret;
 }
 
 /* --- mcast-pool-core: end --- */
@@ -829,7 +831,8 @@ bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const struct net *net,
 			    rtl_fe_mcast_has_non_hw(group))
 				break;
 			count = (u8)rtl_fe_mcast_mask_weight(group->ports);
-			if (count)
+			if (count && m->mcgid[group->mcgid].hw_programmed &&
+			    m->mcgid[group->mcgid].hw_index != RTL_FE_MCAST_NONE)
 				idx = m->mcgid[group->mcgid].hw_index;
 			break;
 		}
@@ -848,26 +851,7 @@ bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const struct net *net,
 static int rtl_fe_mcast_program_ports_locked(struct rtl_fe *fe, u16 mcgid,
 					     const u8 ports[RTL_FE_MCAST_MASK_BYTES])
 {
-	struct rtl_fe_mcast *m = fe->mcast;
-	u32 words[RTL_FE_MCAST_FIB_WORDS];
-	unsigned int i;
-	int ret;
-
-	ret = rtl_fe_mcast_program_locked(fe, mcgid, ports, NULL);
-	if (ret)
-		return ret;
-
-	for (i = 0; i < RTL_FE_MCAST_FIBS; i++) {
-		if (!m->fib[i].used || m->fib[i].mcgid != mcgid)
-			continue;
-		rtl_fe_mcast_fib_encode_port(m->fib[i].port, words);
-		ret = rtl_fe_mcast_fib_write(fe, i, words);
-		if (ret) {
-			rtl_fe_mcast_group_clear(fe, mcgid);
-			return ret;
-		}
-	}
-	return 0;
+	return rtl_fe_mcast_program_locked(fe, mcgid, ports, NULL);
 }
 
 static int rtl_fe_mcast_fib_read(struct rtl_fe *fe, unsigned int index,
@@ -977,49 +961,61 @@ int rtl_fe_mcast_member_set(struct rtl_fe *fe, u16 mcgid, int index,
 
 static int rtl_fe_mcast_elpb_forward(struct rtl_fe *fe, unsigned int port)
 {
-	u32 d1, d0;
+	u32 words[2];
 	int ret;
 
-	rtl_fe_write(fe, RTL_L2FE_PLC_ELPB_ACCESS,
-		     RTL_NI_INDIRECT_ACCESS | port);
-	ret = rtl_fe_mcast_wait(fe, RTL_L2FE_PLC_ELPB_ACCESS);
-	if (ret)
-		return ret;
-	d1 = rtl_fe_read(fe, RTL_L2FE_PLC_ELPB_DATA1);
-	d0 = rtl_fe_read(fe, RTL_L2FE_PLC_ELPB_DATA0);
-	if (d0 & RTL_L2FE_PLC_ELPB_STP_STATUS)
-		return 0;
-
-	rtl_fe_write(fe, RTL_L2FE_PLC_ELPB_DATA1, d1);
-	rtl_fe_write(fe, RTL_L2FE_PLC_ELPB_DATA0,
-		     d0 | RTL_L2FE_PLC_ELPB_STP_STATUS);
-	rtl_fe_write(fe, RTL_L2FE_PLC_ELPB_ACCESS,
-		     RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE | port);
-	return rtl_fe_mcast_wait(fe, RTL_L2FE_PLC_ELPB_ACCESS);
+	rtl_ne_ind_lock(fe->ind, RTL_NE_IND_L2FE_ELPB);
+	ret = rtl_ne_ind_read_desc_locked(fe->ind, RTL_NE_IND_L2FE_ELPB,
+					  RTL_L2FE_PLC_ELPB_ACCESS,
+					  RTL_NI_INDIRECT_ACCESS | port,
+					  RTL_NI_INDIRECT_BUSY,
+					  RTL_L2FE_PLC_ELPB_DATA0,
+					  words, ARRAY_SIZE(words));
+	if (!ret && !(words[0] & RTL_L2FE_PLC_ELPB_STP_STATUS)) {
+		words[0] |= RTL_L2FE_PLC_ELPB_STP_STATUS;
+		ret = rtl_ne_ind_write_desc_locked(fe->ind,
+						   RTL_NE_IND_L2FE_ELPB,
+						   RTL_L2FE_PLC_ELPB_ACCESS,
+						   RTL_NI_INDIRECT_ACCESS |
+						   RTL_NI_INDIRECT_WRITE |
+						   port,
+						   RTL_NI_INDIRECT_BUSY,
+						   RTL_L2FE_PLC_ELPB_DATA0,
+						   words,
+						   ARRAY_SIZE(words));
+	}
+	rtl_ne_ind_unlock(fe->ind, RTL_NE_IND_L2FE_ELPB);
+	return ret;
 }
 
 static int rtl_fe_mcast_ilpb_forward(struct rtl_fe *fe, unsigned int port)
 {
 	u32 words[5];
-	unsigned int i;
 	int ret;
 
-	rtl_fe_write(fe, RTL_L2FE_PP_ILPB_ACCESS,
-		     RTL_NI_INDIRECT_ACCESS | port);
-	ret = rtl_fe_mcast_wait(fe, RTL_L2FE_PP_ILPB_ACCESS);
-	if (ret)
-		return ret;
-	for (i = 0; i < ARRAY_SIZE(words); i++)
-		words[i] = rtl_fe_read(fe, RTL_L2FE_PP_ILPB_DATA(i));
-
-	words[2] |= FIELD_PREP(RTL_L2FE_ILPB_D2_STP_MODE, 3);
-	words[3] |= RTL_L2FE_ILPB_D3_SA_MISS_FWD;
-
-	for (i = 0; i < ARRAY_SIZE(words); i++)
-		rtl_fe_write(fe, RTL_L2FE_PP_ILPB_DATA(i), words[i]);
-	rtl_fe_write(fe, RTL_L2FE_PP_ILPB_ACCESS,
-		     RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE | port);
-	return rtl_fe_mcast_wait(fe, RTL_L2FE_PP_ILPB_ACCESS);
+	rtl_ne_ind_lock(fe->ind, RTL_NE_IND_L2FE_ILPB);
+	ret = rtl_ne_ind_read_desc_locked(fe->ind, RTL_NE_IND_L2FE_ILPB,
+					  RTL_L2FE_PP_ILPB_ACCESS,
+					  RTL_NI_INDIRECT_ACCESS | port,
+					  RTL_NI_INDIRECT_BUSY,
+					  RTL_L2FE_PP_ILPB_DATA0,
+					  words, ARRAY_SIZE(words));
+	if (!ret) {
+		words[2] |= FIELD_PREP(RTL_L2FE_ILPB_D2_STP_MODE, 3);
+		words[3] |= RTL_L2FE_ILPB_D3_SA_MISS_FWD;
+		ret = rtl_ne_ind_write_desc_locked(fe->ind,
+						   RTL_NE_IND_L2FE_ILPB,
+						   RTL_L2FE_PP_ILPB_ACCESS,
+						   RTL_NI_INDIRECT_ACCESS |
+						   RTL_NI_INDIRECT_WRITE |
+						   port,
+						   RTL_NI_INDIRECT_BUSY,
+						   RTL_L2FE_PP_ILPB_DATA0,
+						   words,
+						   ARRAY_SIZE(words));
+	}
+	rtl_ne_ind_unlock(fe->ind, RTL_NE_IND_L2FE_ILPB);
+	return ret;
 }
 
 static int rtl_fe_mcast_mmshp_init(struct rtl_fe *fe)
@@ -1028,29 +1024,36 @@ static int rtl_fe_mcast_mmshp_init(struct rtl_fe *fe)
 	int ret;
 
 	for (p = 0; p < RTL_FE_MCAST_PORTS; p++) {
-		u64 mask;
-		u32 d1, d0;
+		u32 words[2];
 
-		rtl_fe_write(fe, RTL_L2FE_PLE_PORT_MMSHP_ACCESS,
-			     RTL_NI_INDIRECT_ACCESS | p);
-		ret = rtl_fe_mcast_wait(fe, RTL_L2FE_PLE_PORT_MMSHP_ACCESS);
+		rtl_ne_ind_lock(fe->ind, RTL_NE_IND_L2FE_MMSHP);
+		ret = rtl_ne_ind_read_desc_locked(fe->ind,
+						  RTL_NE_IND_L2FE_MMSHP,
+						  RTL_L2FE_PLE_PORT_MMSHP_ACCESS,
+						  RTL_NI_INDIRECT_ACCESS | p,
+						  RTL_NI_INDIRECT_BUSY,
+						  RTL_L2FE_PLE_PORT_MMSHP_DATA0,
+						  words, ARRAY_SIZE(words));
+		if (!ret && !words[0] && !words[1]) {
+			u64 mask = ~BIT_ULL(p);
+
+			words[0] = lower_32_bits(mask);
+			words[1] = upper_32_bits(mask);
+			ret = rtl_ne_ind_write_desc_locked(fe->ind,
+							   RTL_NE_IND_L2FE_MMSHP,
+							   RTL_L2FE_PLE_PORT_MMSHP_ACCESS,
+							   RTL_NI_INDIRECT_ACCESS |
+							   RTL_NI_INDIRECT_WRITE |
+							   p,
+							   RTL_NI_INDIRECT_BUSY,
+							   RTL_L2FE_PLE_PORT_MMSHP_DATA0,
+							   words,
+							   ARRAY_SIZE(words));
+		}
+		rtl_ne_ind_unlock(fe->ind, RTL_NE_IND_L2FE_MMSHP);
 		if (ret)
 			return ret;
-		d1 = rtl_fe_read(fe, RTL_L2FE_PLE_PORT_MMSHP_DATA1);
-		d0 = rtl_fe_read(fe, RTL_L2FE_PLE_PORT_MMSHP_DATA0);
-		if (d1 || d0)
-			continue;
-
-		mask = ~BIT_ULL(p);
-		rtl_fe_write(fe, RTL_L2FE_PLE_PORT_MMSHP_DATA1,
-			     upper_32_bits(mask));
-		rtl_fe_write(fe, RTL_L2FE_PLE_PORT_MMSHP_DATA0,
-			     lower_32_bits(mask));
-		rtl_fe_write(fe, RTL_L2FE_PLE_PORT_MMSHP_ACCESS,
-			     RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE | p);
-		ret = rtl_fe_mcast_wait(fe, RTL_L2FE_PLE_PORT_MMSHP_ACCESS);
-		if (ret)
-			return ret;
+		cond_resched();
 	}
 	return 0;
 }
@@ -1096,15 +1099,16 @@ int rtl_fe_mcast_prepare(struct rtl_fe *fe)
 		   FIELD_PREP(RTL_L2FE_PP_DPB_LDPID_PATTERN,
 			      RTL_FE_MC_DPB_PATTERN));
 	for (i = 0; i < RTL_FE_MC_DPB_ENTRIES; i++) {
-		rtl_fe_write(fe, RTL_L2FE_PP_DPB_CFG_DATA,
-			     RTL_L2FE_PP_DPB_BYPASS |
-			     FIELD_PREP(RTL_L2FE_PP_DPB_LDPID,
-					RTL_FE_MC_LDPID) |
-			     FIELD_PREP(RTL_L2FE_PP_DPB_COS, 0));
-		rtl_fe_write(fe, RTL_L2FE_PP_DPB_CFG_ACCESS,
-			     RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE |
-			     i);
-		ret = rtl_fe_mcast_wait(fe, RTL_L2FE_PP_DPB_CFG_ACCESS);
+		u32 val = RTL_L2FE_PP_DPB_BYPASS |
+			  FIELD_PREP(RTL_L2FE_PP_DPB_LDPID, RTL_FE_MC_LDPID) |
+			  FIELD_PREP(RTL_L2FE_PP_DPB_COS, 0);
+
+		ret = rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L2FE_DPB,
+					    RTL_L2FE_PP_DPB_CFG_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | i,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_PP_DPB_CFG_DATA, &val, 1);
 		if (ret)
 			return ret;
 	}
@@ -1120,13 +1124,14 @@ int rtl_fe_mcast_prepare(struct rtl_fe *fe)
 
 	for (i = 0; i < ARRAY_SIZE(ippb_ports); i++) {
 		unsigned int port = ippb_ports[i];
+		u32 val = FIELD_PREP(RTL_L2FE_PP_IPPB_LSPID, port);
 
-		rtl_fe_write(fe, RTL_L2FE_PP_IPPB_DATA,
-			     FIELD_PREP(RTL_L2FE_PP_IPPB_LSPID, port));
-		rtl_fe_write(fe, RTL_L2FE_PP_IPPB_ACCESS,
-			     RTL_NI_INDIRECT_ACCESS | RTL_NI_INDIRECT_WRITE |
-			     port);
-		ret = rtl_fe_mcast_wait(fe, RTL_L2FE_PP_IPPB_ACCESS);
+		ret = rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L2FE_IPPB,
+					    RTL_L2FE_PP_IPPB_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | port,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_PP_IPPB_DATA, &val, 1);
 		if (ret)
 			return ret;
 	}
@@ -1262,8 +1267,12 @@ static void rtl_fe_mcast_group_reconcile(struct rtl_fe *fe,
 		rtl_fe_mcast_group_release(fe, group);
 		return;
 	}
-	if (!reprogram || !mcast_hw || rtl_fe_mcast_ready_locked(fe))
+	if (!reprogram)
 		return;
+	if (!mcast_hw || rtl_fe_mcast_ready_locked(fe)) {
+		fe->mcast->mcgid[group->mcgid].hw_programmed = false;
+		return;
+	}
 	if (rtl_fe_mcast_mask_empty(group->ports))
 		rtl_fe_mcast_group_clear(fe, group->mcgid);
 	else
@@ -1527,6 +1536,8 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 				rtl_fe_mcast_program_ports_locked(fe,
 								  found->mcgid,
 								  found->ports);
+			else
+				m->mcgid[found->mcgid].hw_programmed = false;
 		}
 		goto unlock;
 	}
@@ -1687,10 +1698,12 @@ static int rtl_fe_mcast_show(struct seq_file *s, void *unused)
 	{
 		u32 dpb0 = 0, l3pe_lo, l3pe_hi;
 
-		rtl_fe_write(fe, RTL_L2FE_PP_DPB_CFG_ACCESS,
-			     RTL_NI_INDIRECT_ACCESS | 0);
-		if (!rtl_fe_mcast_wait(fe, RTL_L2FE_PP_DPB_CFG_ACCESS))
-			dpb0 = rtl_fe_read(fe, RTL_L2FE_PP_DPB_CFG_DATA);
+		if (rtl_ne_ind_read_desc(fe->ind, RTL_NE_IND_L2FE_DPB,
+					 RTL_L2FE_PP_DPB_CFG_ACCESS,
+					 RTL_NI_INDIRECT_ACCESS | 0,
+					 RTL_NI_INDIRECT_BUSY,
+					 RTL_L2FE_PP_DPB_CFG_DATA, &dpb0, 1))
+			dpb0 = 0;
 		rtl_fe_write(fe, RTL_FE_GLB_DBG_SEL, RTL_FE_L3FE_PE_HDRA_LO);
 		l3pe_lo = rtl_fe_read(fe, RTL_FE_GLB_DBG_DATA);
 		rtl_fe_write(fe, RTL_FE_GLB_DBG_SEL, RTL_FE_L3FE_PE_HDRA_HI);
